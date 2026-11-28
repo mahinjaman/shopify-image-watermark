@@ -1,0 +1,181 @@
+{% comment %}
+  Product Watermark (app embed)
+
+  Rewrites this product's image URLs to the Watermark Manager App Proxy
+  (/apps/watermark/image). The proxy returns an image with the watermark
+  rendered into the pixels. Shopify's original images are never modified.
+
+  Settings summary comes from app-data metafields written by the app:
+    app.metafields.watermark.version     -> cache-busting version
+    app.metafields.watermark.global      -> "1" if a global watermark is active
+    app.metafields.watermark.collections -> ",123,456," watermarked collection ids
+{% endcomment %}
+
+{%- if request.page_type == 'product' and product -%}
+  {%- liquid
+    assign wm_version = app.metafields.watermark.version.value
+    assign wm_global = app.metafields.watermark.global.value
+    assign wm_collections = app.metafields.watermark.collections.value | default: ''
+    assign wm_active = false
+
+    if wm_version == blank
+      assign wm_active = true
+    elsif wm_global == '1'
+      assign wm_active = true
+    else
+      for wm_collection in product.collections
+        assign wm_needle = ',' | append: wm_collection.id | append: ','
+        if wm_collections contains wm_needle
+          assign wm_active = true
+          break
+        endif
+      endfor
+    endif
+  -%}
+
+  {%- if wm_active -%}
+    <script>
+      (function () {
+        var cfg = {
+          productId: {{ product.id | json }},
+          version: {{ wm_version | default: '' | json }},
+          files: [
+            {%- for media in product.media -%}
+              {%- if media.media_type == 'image' -%}
+                {{ media.preview_image | image_url: width: 100 | json }},
+              {%- endif -%}
+            {%- endfor -%}
+          ]
+        };
+
+        var PROXY = '/apps/watermark/image';
+        var DEFAULT_WIDTH = 1000;
+        var SIZE_SUFFIX = /_(?:\d+x\d*|\d*x\d+|pico|icon|thumb|small|compact|medium|large|grande|original|master)(?:_crop_[a-z]+)?(?:@\dx)?(?=\.[a-z0-9]+$)/;
+
+        function fileName(u) {
+          try {
+            var url = new URL(u, location.href);
+            if (url.pathname.indexOf(PROXY) === 0) return null;
+            var last = decodeURIComponent(url.pathname.split('/').pop() || '').toLowerCase();
+            return last.replace(SIZE_SUFFIX, '') || null;
+          } catch (e) {
+            return null;
+          }
+        }
+
+        var files = {};
+        cfg.files.forEach(function (f) {
+          var n = fileName(f);
+          if (n) files[n] = true;
+        });
+        if (!Object.keys(files).length) return;
+
+        function widthOf(u, fallback) {
+          try {
+            var url = new URL(u, location.href);
+            var w = parseInt(url.searchParams.get('width') || '', 10);
+            if (w > 0) return w;
+            var m = url.pathname.match(/_(\d+)x/);
+            if (m) return parseInt(m[1], 10);
+          } catch (e) {}
+          return fallback;
+        }
+
+        function proxied(u, w) {
+          var name = fileName(u);
+          if (!name || !files[name]) return null;
+          var q = 'product_id=' + encodeURIComponent(cfg.productId) +
+            '&src=' + encodeURIComponent(name) +
+            '&w=' + encodeURIComponent(w);
+          if (cfg.version) q += '&v=' + encodeURIComponent(cfg.version);
+          return PROXY + '?' + q;
+        }
+
+        function rewriteSrcset(value) {
+          var changed = false;
+          var out = value.split(',').map(function (part) {
+            var t = part.trim();
+            if (!t) return t;
+            var bits = t.split(/\s+/);
+            var descriptor = bits[1] || '';
+            var w = /w$/.test(descriptor) ? parseInt(descriptor, 10) : widthOf(bits[0], DEFAULT_WIDTH);
+            var p = proxied(bits[0], w);
+            if (!p) return t;
+            changed = true;
+            return descriptor ? p + ' ' + descriptor : p;
+          }).join(', ');
+          return changed ? out : null;
+        }
+
+        var ATTRS = ['src', 'srcset', 'data-src', 'data-srcset'];
+
+        function restore(el) {
+          el.setAttribute('data-wm-failed', '1');
+          ATTRS.forEach(function (a) {
+            var orig = el.getAttribute('data-wm-orig-' + a);
+            if (orig !== null) el.setAttribute(a, orig);
+          });
+        }
+
+        function processEl(el) {
+          if (el.getAttribute('data-wm-failed') === '1') return;
+          ATTRS.forEach(function (a) {
+            var value = el.getAttribute(a);
+            if (!value) return;
+            var next = /srcset$/.test(a)
+              ? rewriteSrcset(value)
+              : proxied(value, widthOf(value, DEFAULT_WIDTH));
+            if (next && next !== value) {
+              el.setAttribute('data-wm-orig-' + a, value);
+              el.setAttribute(a, next);
+            }
+          });
+          if (el.tagName === 'IMG' && !el.__wmErrorBound) {
+            el.__wmErrorBound = true;
+            el.addEventListener('error', function () {
+              // If the watermark service fails, never leave a broken image.
+              if (el.getAttribute('data-wm-failed') !== '1') restore(el);
+            });
+          }
+        }
+
+        function scan(root) {
+          if (!root || !root.querySelectorAll) return;
+          if (root.tagName === 'IMG' || root.tagName === 'SOURCE') processEl(root);
+          root.querySelectorAll('img, picture source').forEach(processEl);
+        }
+
+        scan(document);
+
+        new MutationObserver(function (mutations) {
+          mutations.forEach(function (m) {
+            if (m.type === 'attributes') {
+              processEl(m.target);
+            } else {
+              m.addedNodes.forEach(function (n) {
+                if (n.nodeType === 1) scan(n);
+              });
+            }
+          });
+        }).observe(document.documentElement, {
+          subtree: true,
+          childList: true,
+          attributes: true,
+          attributeFilter: ATTRS
+        });
+
+        if (document.readyState === 'loading') {
+          document.addEventListener('DOMContentLoaded', function () { scan(document); });
+        }
+      })();
+    </script>
+  {%- endif -%}
+{%- endif -%}
+
+{% schema %}
+{
+  "name": "Product Watermark",
+  "target": "body",
+  "settings": []
+}
+{% endschema %}
