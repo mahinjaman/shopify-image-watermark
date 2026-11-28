@@ -45,6 +45,7 @@ model WatermarkSetting {
   opacity      Int      @default(60) // percent 5-100
   fontSize     Int      @default(5) // percent of image width 1-20
   rotation     Int      @default(0) // degrees, -90 to 90
+  design       String   @default("classic") // classic, shadow, badge, outline, tiled
   priority     Int      @default(0) // higher wins when a product is in several collections
   updatedAt    DateTime @updatedAt
 

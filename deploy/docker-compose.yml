@@ -1,0 +1,41 @@
+# Production stack for the VPS. Runs next to other services without touching them:
+# - the app listens only on 127.0.0.1:3100 (not public)
+# - public HTTPS comes from a Cloudflare Tunnel (outbound connection, no open ports,
+#   no changes to any existing reverse proxy on ports 80/443)
+#
+# Usage on the VPS (from the repo root):
+#   cp deploy/.env.production.example deploy/.env.production   # then fill it in
+#   docker compose -f deploy/docker-compose.yml up -d --build
+name: watermark-manager
+
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: watermark-manager:latest
+    container_name: watermark-manager-app
+    restart: unless-stopped
+    env_file: .env.production
+    ports:
+      - "127.0.0.1:3100:3000"
+    volumes:
+      - ../../watermark-data:/data
+    # Small shared VPS: keep the app from starving other services.
+    mem_limit: 700m
+    cpus: 0.8
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    container_name: watermark-manager-tunnel
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    env_file: .env.production
+    depends_on:
+      - app
+    mem_limit: 128m

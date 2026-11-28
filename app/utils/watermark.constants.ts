@@ -26,6 +26,21 @@ export const LIMITS = {
 
 export const DEFAULT_COLOR = "#ffffff";
 
+export const WATERMARK_DESIGNS = ["classic", "shadow", "badge", "outline", "tiled"] as const;
+export type WatermarkDesign = (typeof WATERMARK_DESIGNS)[number];
+
+export const DESIGN_INFO: Record<WatermarkDesign, { label: string; description: string }> = {
+  classic: { label: "Classic", description: "Solid text with a thin outline" },
+  shadow: { label: "Shadow", description: "Soft drop shadow, no outline" },
+  badge: { label: "Badge", description: "Text on a rounded label" },
+  outline: { label: "Outline", description: "Hollow, outlined letters" },
+  tiled: { label: "Tiled", description: "Repeated across the whole image" },
+};
+
+export function isWatermarkDesign(value: string): value is WatermarkDesign {
+  return (WATERMARK_DESIGNS as readonly string[]).includes(value);
+}
+
 export function isWatermarkPosition(value: string): value is WatermarkPosition {
   return (WATERMARK_POSITIONS as readonly string[]).includes(value);
 }
@@ -67,6 +82,8 @@ export type WatermarkStyle = {
   color?: string;
   /** Degrees, -90..90. Negative = counter-clockwise (e.g. -45 = diagonal up). */
   rotation?: number;
+  /** Visual design, default "classic". */
+  design?: string;
 };
 
 export type WatermarkLayout = {
@@ -85,6 +102,26 @@ export type WatermarkLayout = {
   cx: number;
   cy: number;
 };
+
+/**
+ * Estimated width of `text` in em for a bold sans-serif font (DejaVu Sans Bold
+ * on the server, Arial/Helvetica Bold in browsers). Per-character classes are
+ * much closer than a single average, so labels and edge placement fit.
+ */
+export function estimateTextWidthEm(text: string): number {
+  let w = 0;
+  for (const ch of text) {
+    if (ch === " ") w += 0.35;
+    else if ("iIl.,:;'|!".includes(ch)) w += 0.36;
+    else if ("fjrt()[]-".includes(ch)) w += 0.47;
+    else if ("mwMW@".includes(ch)) w += 1.0;
+    else if (/[A-Z]/.test(ch)) w += 0.77;
+    else if (/[0-9]/.test(ch)) w += 0.7;
+    else if (/[a-z]/.test(ch)) w += 0.66;
+    else w += 0.9; // other scripts / symbols: be generous
+  }
+  return Math.max(0.5, w);
+}
 
 /** Computes where/how the text is drawn on an image of the given size. */
 export function computeWatermarkLayout(
@@ -109,11 +146,13 @@ export function computeWatermarkLayout(
   const cos = Math.cos(rad);
   const sin = Math.sin(rad);
 
-  // Estimated text box per 1px of font size (~0.62em glyph width, bold sans).
-  const widthPerPx = Math.max(1, text.length) * 0.62;
+  // Estimated text box per 1px of font size (badge adds its label padding).
+  const isBadge = style.design === "badge";
+  const widthPerPx = estimateTextWidthEm(text) + (isBadge ? 1.1 : 0);
+  const heightPerPx = isBadge ? 1.6 : 1;
   // Size of the (rotated) text bounding box per 1px of font size.
-  const boxWPerPx = widthPerPx * cos + 1 * sin;
-  const boxHPerPx = widthPerPx * sin + 1 * cos;
+  const boxWPerPx = widthPerPx * cos + heightPerPx * sin;
+  const boxHPerPx = widthPerPx * sin + heightPerPx * cos;
 
   // Keep the (rotated) text inside the image.
   const maxByWidth = (width * 0.9) / boxWPerPx;
@@ -179,4 +218,122 @@ export function computeWatermarkLayout(
     cx,
     cy,
   };
+}
+
+export function escapeXml(text: string) {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+const r2 = (n: number) => Math.round(n * 100) / 100;
+
+/**
+ * Builds the complete watermark overlay as an SVG document of the image size.
+ * Used by BOTH the server (Sharp composite) and the admin live preview, so the
+ * preview always matches what customers get. Returns null if there's no text.
+ */
+export function buildWatermarkSvg(
+  width: number,
+  height: number,
+  style: WatermarkStyle,
+): string | null {
+  const design: WatermarkDesign =
+    style.design && isWatermarkDesign(style.design) ? style.design : "classic";
+  const l = computeWatermarkLayout(width, height, style);
+  if (!l.text) return null;
+
+  const t = escapeXml(l.text);
+  const font = `font-family="${WATERMARK_FONT_FAMILY}" font-weight="bold" font-size="${l.fontSize}"`;
+  const solid = `fill="${l.fill}" fill-opacity="${r2(l.fillOpacity)}"`;
+  const outlined = `stroke="${l.stroke}" stroke-opacity="${r2(l.strokeOpacity)}" stroke-width="${l.strokeWidth}" paint-order="stroke"`;
+  const rotate = l.rotation ? ` transform="rotate(${l.rotation} ${r2(l.cx)} ${r2(l.cy)})"` : "";
+  const textAt = (x: number, y: number, attrs: string, anchor: string = l.anchor) =>
+    `<text x="${r2(x)}" y="${r2(y)}" text-anchor="${anchor}" ${font} ${attrs}>${t}</text>`;
+
+  let defs = "";
+  let body = "";
+
+  switch (design) {
+    case "shadow": {
+      const blur = r2(Math.max(1, l.fontSize * 0.06));
+      const offset = r2(Math.max(1, l.fontSize * 0.05));
+      defs = `<filter id="wm-shadow" x="-20%" y="-50%" width="140%" height="200%">
+  <feGaussianBlur in="SourceAlpha" stdDeviation="${blur}"/>
+  <feOffset dx="${offset}" dy="${offset}" result="o"/>
+  <feFlood flood-color="#000000" flood-opacity="${r2(Math.min(0.85, l.fillOpacity + 0.15))}"/>
+  <feComposite in2="o" operator="in"/>
+  <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+</filter>`;
+      body = `<g${rotate}>${textAt(l.x, l.y, `${solid} filter="url(#wm-shadow)"`)}</g>`;
+      break;
+    }
+
+    case "outline": {
+      const sw = r2(Math.max(1.5, l.fontSize / 14));
+      body = `<g${rotate}>${textAt(l.x, l.y, `fill="none" stroke="${l.fill}" stroke-opacity="${r2(l.fillOpacity)}" stroke-width="${sw}"`)}</g>`;
+      break;
+    }
+
+    case "badge": {
+      const textW = estimateTextWidthEm(l.text) * l.fontSize;
+      const padX = l.fontSize * 0.55;
+      const padY = l.fontSize * 0.3;
+      const pos = style.position;
+      // Move inward so the label (not just the text) stays inside the image.
+      const dx = l.rotation ? 0 : pos.endsWith("left") ? padX : pos.endsWith("right") ? -padX : 0;
+      const dy = l.rotation ? 0 : pos.startsWith("top") ? padY : pos.startsWith("bottom") ? -padY : 0;
+      const x = l.x + dx;
+      const y = l.y + dy;
+      const left = l.anchor === "start" ? x : l.anchor === "end" ? x - textW : x - textW / 2;
+      const boxW = textW + padX * 2;
+      const boxH = l.fontSize * 0.98 + padY * 2;
+      const boxX = left - padX;
+      const boxY = y - l.fontSize * 0.78 - padY;
+      body = `<g${rotate}>
+  <rect x="${r2(boxX)}" y="${r2(boxY)}" width="${r2(boxW)}" height="${r2(boxH)}" rx="${r2(boxH * 0.3)}" fill="${l.stroke}" fill-opacity="${r2(Math.min(0.8, l.fillOpacity * 0.75))}"/>
+  ${textAt(x, y, solid)}
+</g>`;
+      break;
+    }
+
+    case "tiled": {
+      const angle = l.rotation || -30;
+      const textW = estimateTextWidthEm(l.text) * l.fontSize;
+      let stepX = textW + l.fontSize * 3;
+      let stepY = l.fontSize * 4;
+      const diag = Math.sqrt(width * width + height * height);
+      // Cap the number of repetitions for very small text.
+      const maxItems = 1500;
+      const estimate = (diag / stepX + 2) * (diag / stepY + 2);
+      if (estimate > maxItems) {
+        const k = Math.sqrt(estimate / maxItems);
+        stepX *= k;
+        stepY *= k;
+      }
+      const cx = width / 2;
+      const cy = height / 2;
+      const items: string[] = [];
+      let row = 0;
+      for (let y = cy - diag / 2; y <= cy + diag / 2 + stepY; y += stepY, row++) {
+        const shift = row % 2 ? stepX / 2 : 0;
+        for (let x = cx - diag / 2 - stepX + shift; x <= cx + diag / 2 + stepX; x += stepX) {
+          items.push(textAt(x, y, `${solid} ${outlined}`, "middle"));
+        }
+      }
+      body = `<g transform="rotate(${angle} ${r2(cx)} ${r2(cy)})">${items.join("")}</g>`;
+      break;
+    }
+
+    default: {
+      body = `<g${rotate}>${textAt(l.x, l.y, `${solid} ${outlined}`)}</g>`;
+    }
+  }
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">${
+    defs ? `<defs>${defs}</defs>` : ""
+  }${body}</svg>`;
 }

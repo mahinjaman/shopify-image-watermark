@@ -1,3 +1,10 @@
+.git
 .cache
+.shopify
+.react-router
 build
 node_modules
+prisma/dev.sqlite
+prisma/dev.sqlite-journal
+deploy/.env.production
+public/test

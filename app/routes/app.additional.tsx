@@ -8,14 +8,17 @@ import prisma from "../db.server";
 import { getImageCache } from "../utils/watermark-cache.server";
 import { syncStorefrontConfig } from "../utils/watermark-settings.server";
 import {
+  buildWatermarkSvg,
   clamp,
-  computeWatermarkLayout,
   DEFAULT_COLOR,
+  DESIGN_INFO,
   GLOBAL_COLLECTION_ID,
+  isWatermarkDesign,
   isWatermarkPosition,
   LIMITS,
   normalizeColor,
-  WATERMARK_FONT_FAMILY,
+  WATERMARK_DESIGNS,
+  type WatermarkDesign,
   type WatermarkPosition,
 } from "../utils/watermark.constants";
 
@@ -53,6 +56,7 @@ type SampleNode = {
 
 type FormValues = {
   enabled: boolean;
+  design: WatermarkDesign;
   text: string;
   position: WatermarkPosition;
   color: string;
@@ -64,6 +68,7 @@ type FormValues = {
 
 const DEFAULT_VALUES: FormValues = {
   enabled: true,
+  design: "classic",
   text: "",
   position: "bottom-right",
   color: DEFAULT_COLOR,
@@ -162,6 +167,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
       opacity: s.opacity,
       fontSize: s.fontSize,
       rotation: s.rotation,
+      design: s.design,
       priority: s.priority,
       active: s.enabled && s.text.trim().length > 0,
       updatedAt: s.updatedAt.toISOString(),
@@ -181,6 +187,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
     values: own
       ? ({
           enabled: own.enabled,
+          design: isWatermarkDesign(own.design) ? own.design : "classic",
           text: own.text,
           position: isWatermarkPosition(own.position) ? own.position : "bottom-right",
           color: normalizeColor(own.color),
@@ -228,9 +235,11 @@ export async function action({ request }: ActionFunctionArgs) {
     if (text.length > LIMITS.textMax) {
       return { ok: false, intent, message: `Text must be ${LIMITS.textMax} characters or less` };
     }
+    const design = String(form.get("design") ?? "classic");
     const data = {
       text,
       position,
+      design: isWatermarkDesign(design) ? design : "classic",
       enabled: String(form.get("enabled")) === "true",
       color: normalizeColor(String(form.get("color") ?? "")),
       opacity: toInt(form.get("opacity"), LIMITS.opacity.min, LIMITS.opacity.max, LIMITS.opacity.default),
@@ -476,7 +485,34 @@ function Editor({ data }: { data: ReturnType<typeof useLoaderData<typeof loader>
             />
 
             <s-stack direction="block" gap="small-200">
+              <s-text type="strong">Design</s-text>
+              <div style={styles.designGrid} role="radiogroup" aria-label="Watermark design">
+                {WATERMARK_DESIGNS.map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    role="radio"
+                    aria-checked={values.design === d}
+                    title={DESIGN_INFO[d].description}
+                    onClick={() => set("design", d)}
+                    style={{
+                      ...styles.designCard,
+                      ...(values.design === d ? styles.designCardActive : {}),
+                    }}
+                  >
+                    <DesignThumb design={d} values={values} />
+                    <span style={styles.designLabel}>{DESIGN_INFO[d].label}</span>
+                  </button>
+                ))}
+              </div>
+              <s-text color="subdued">{DESIGN_INFO[values.design].description}</s-text>
+            </s-stack>
+
+            <s-stack direction="block" gap="small-200">
               <s-text type="strong">Position</s-text>
+              {values.design === "tiled" && (
+                <s-text color="subdued">Tiled design covers the whole image, so position is not used.</s-text>
+              )}
               <div style={styles.positionGrid} role="radiogroup" aria-label="Watermark position">
                 {POSITION_GRID.map((p, i) =>
                   p ? (
@@ -657,7 +693,7 @@ function Editor({ data }: { data: ReturnType<typeof useLoaderData<typeof loader>
                   <s-table-cell>
                     <span style={styles.inlineRow}>
                       <span style={{ ...styles.miniSwatch, background: r.color }} />
-                      {POSITION_LABELS[r.position as WatermarkPosition] ?? r.position} · {r.opacity}% · {r.fontSize}%{r.rotation ? ` · ${r.rotation}°` : ""}
+                      {POSITION_LABELS[r.position as WatermarkPosition] ?? r.position} · {isWatermarkDesign(r.design) ? DESIGN_INFO[r.design].label : "Classic"} · {r.opacity}% · {r.fontSize}%{r.rotation ? ` · ${r.rotation}°` : ""}
                     </span>
                   </s-table-cell>
                   <s-table-cell>{r.collectionId === GLOBAL_COLLECTION_ID ? "Fallback" : r.priority}</s-table-cell>
@@ -769,10 +805,7 @@ function LivePreview({
     }
   };
 
-  const layout = useMemo(
-    () => (values.text.trim() ? computeWatermarkLayout(dims.w, dims.h, values) : null),
-    [dims, values],
-  );
+  const overlay = useMemo(() => svgDataUri(buildWatermarkSvg(dims.w, dims.h, values)), [dims, values]);
 
   return (
     <div style={styles.previewFrame}>
@@ -788,30 +821,13 @@ function LivePreview({
         <div style={styles.previewPlaceholder} />
       )}
 
-      {layout && (
-        <svg
-          viewBox={`0 0 ${dims.w} ${dims.h}`}
-          style={{ ...styles.previewOverlay, opacity: values.enabled ? 1 : 0.35 }}
+      {overlay && (
+        <img
+          src={overlay}
+          alt=""
           aria-hidden="true"
-        >
-          <text
-            x={layout.x}
-            y={layout.y}
-            textAnchor={layout.anchor}
-            transform={layout.rotation ? `rotate(${layout.rotation} ${layout.cx} ${layout.cy})` : undefined}
-            fontFamily={WATERMARK_FONT_FAMILY}
-            fontSize={layout.fontSize}
-            fontWeight="bold"
-            fill={layout.fill}
-            fillOpacity={layout.fillOpacity}
-            stroke={layout.stroke}
-            strokeOpacity={layout.strokeOpacity}
-            strokeWidth={layout.strokeWidth}
-            paintOrder="stroke"
-          >
-            {layout.text}
-          </text>
-        </svg>
+          style={{ ...styles.previewOverlay, opacity: values.enabled ? 1 : 0.35 }}
+        />
       )}
 
       {!values.enabled && <span style={styles.previewBadge}>Disabled — not shown on storefront</span>}
@@ -820,7 +836,62 @@ function LivePreview({
   );
 }
 
+function svgDataUri(svg: string | null) {
+  return svg ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}` : null;
+}
+
+/** Small sample tile showing what a design looks like with the current text/color. */
+function DesignThumb({ design, values }: { design: WatermarkDesign; values: FormValues }) {
+  const src = useMemo(
+    () =>
+      svgDataUri(
+        buildWatermarkSvg(160, 100, {
+          text: values.text.trim() || "Brand",
+          position: "center",
+          design,
+          color: values.color,
+          opacity: Math.max(70, values.opacity),
+          fontSize: design === "tiled" ? 9 : 14,
+          rotation: design === "tiled" ? -30 : 0,
+        }),
+      ),
+    [design, values.text, values.color, values.opacity],
+  );
+  return (
+    <span style={styles.designThumb}>
+      {src && <img src={src} alt="" style={styles.designThumbImg} />}
+    </span>
+  );
+}
+
 const styles: Record<string, React.CSSProperties> = {
+  designGrid: {
+    display: "grid",
+    gridTemplateColumns: "repeat(auto-fill, minmax(96px, 1fr))",
+    gap: 8,
+  },
+  designCard: {
+    display: "flex",
+    flexDirection: "column",
+    gap: 6,
+    padding: 6,
+    border: "1px solid #d4d4d4",
+    borderRadius: 10,
+    background: "#fff",
+    cursor: "pointer",
+    textAlign: "center",
+  },
+  designCardActive: { borderColor: "#005bd3", boxShadow: "0 0 0 1px #005bd3", background: "#f2f8ff" },
+  designThumb: {
+    display: "block",
+    width: "100%",
+    aspectRatio: "16 / 10",
+    borderRadius: 6,
+    overflow: "hidden",
+    background: "linear-gradient(135deg, #e9e4da 0%, #8aa1b8 55%, #3b4b5c 100%)",
+  },
+  designThumbImg: { width: "100%", height: "100%", display: "block" },
+  designLabel: { fontSize: 12, fontWeight: 600, color: "#303030" },
   positionGrid: {
     display: "grid",
     gridTemplateColumns: "repeat(3, 1fr)",

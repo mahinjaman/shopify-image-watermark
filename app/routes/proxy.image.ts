@@ -195,6 +195,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
       fontSize: setting.fontSize,
       color: normalizeColor(setting.color),
       rotation: setting.rotation,
+      design: setting.design,
       renderer: RENDERER_VERSION,
     });
 
@@ -229,6 +230,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
           fontSize: setting.fontSize,
           color: setting.color,
           rotation: setting.rotation,
+          design: setting.design,
         }),
       );
 
